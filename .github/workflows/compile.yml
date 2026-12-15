@@ -1,0 +1,118 @@
+name: Compile sing-box rule-sets
+
+on:
+  schedule:
+    - cron: "0 20 * * *"
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: write
+
+concurrency:
+  group: compile-srs
+  cancel-in-progress: true
+
+jobs:
+  compile:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install latest stable sing-box
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          tag=$(gh release view --repo SagerNet/sing-box --json tagName --jq .tagName)
+          ver="${tag#v}"
+          echo "SING_BOX_VERSION=${ver}" >> "$GITHUB_ENV"
+          url="https://github.com/SagerNet/sing-box/releases/download/${tag}/sing-box-${ver}-linux-amd64.tar.gz"
+          curl -fsSL "$url" -o /tmp/sing-box.tar.gz
+          tar -xzf /tmp/sing-box.tar.gz -C /tmp
+          install -m 755 "/tmp/sing-box-${ver}-linux-amd64/sing-box" /usr/local/bin/sing-box
+          sing-box version
+
+      - name: Fetch and compile Sukka rule-sets
+        run: |
+          set -euo pipefail
+          mkdir -p out/sukka/domainset out/sukka/non_ip tmp
+
+          compile_one() {
+            local rel="$1"
+            local src_url="https://ruleset.skk.moe/sing-box/${rel}.json"
+            local json_file="tmp/${rel//\//-}.json"
+            local srs_file="out/sukka/${rel}.srs"
+
+            echo "==> Fetching ${src_url}"
+            curl -fsSL --retry 3 --retry-delay 2 --max-time 60 "$src_url" -o "$json_file"
+            test -s "$json_file"
+
+            echo "==> Compiling ${srs_file}"
+            sing-box rule-set compile "$json_file" -o "$srs_file"
+            test -s "$srs_file"
+
+            # Sanity check: binary round-trips cleanly
+            sing-box rule-set decompile "$srs_file" -o "${json_file}.check"
+            test -s "${json_file}.check"
+            ls -lh "$json_file" "$srs_file"
+          }
+
+          compile_one "domainset/reject"
+          compile_one "non_ip/reject"
+
+          python3 - <<'PY'
+          import hashlib, json, os, datetime
+
+          files = {}
+          for rel in ("sukka/domainset/reject.srs", "sukka/non_ip/reject.srs"):
+              p = os.path.join("out", rel)
+              data = open(p, "rb").read()
+              files[rel] = {
+                  "bytes": len(data),
+                  "sha256": hashlib.sha256(data).hexdigest(),
+              }
+
+          manifest = {
+              "sing_box_version": os.environ["SING_BOX_VERSION"],
+              "updated_at": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+              "files": files,
+          }
+          with open("out/manifest.json", "w") as f:
+              json.dump(manifest, f, indent=2)
+              f.write("\n")
+          print(json.dumps(manifest, indent=2))
+          PY
+
+      - name: Publish to orphan srs branch
+        run: |
+          set -euo pipefail
+          new_hashes=$(cd out && sha256sum sukka/domainset/reject.srs sukka/non_ip/reject.srs)
+
+          if git ls-remote --exit-code --heads origin srs >/dev/null 2>&1; then
+            git fetch --depth=1 origin srs
+            old_hashes=$(git show origin/srs:manifest.json 2>/dev/null | python3 -c '
+          import json, sys
+          m = json.load(sys.stdin)
+          for k in ("sukka/domainset/reject.srs", "sukka/non_ip/reject.srs"):
+              print(f"{m[\"files\"][k][\"sha256\"]}  {k}")
+          ' || true)
+            if [ "$new_hashes" = "$old_hashes" ]; then
+              echo "Rule-sets unchanged, skipping push."
+              exit 0
+            fi
+          fi
+
+          work=$(mktemp -d)
+          cp -R out/. "$work/"
+          cd "$work"
+          git init -b srs
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          git commit -m "chore: update compiled .srs rule-sets (sing-box ${SING_BOX_VERSION})"
+          git remote add origin "https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}.git"
+          git push --force origin srs
