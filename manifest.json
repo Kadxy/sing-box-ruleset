@@ -1,0 +1,14 @@
+{
+  "sing_box_version": "1.14.10",
+  "updated_at": "2026-12-18T23:27:31Z",
+  "files": {
+    "sukka/domainset/reject.srs": {
+      "bytes": 1407402,
+      "sha256": "fbf30ccf56d2059c91e2c0d767b38f226ba9ca4a74e359ce6c85872e266917db"
+    },
+    "sukka/non_ip/reject.srs": {
+      "bytes": 3132,
+      "sha256": "4d0b03a2e3a7e48b438dce87fd493e8e35d6def6c7633e4807dc897c7c18c7d3"
+    }
+  }
+}
